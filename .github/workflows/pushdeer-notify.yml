@@ -10,24 +10,42 @@ name: PushDeer VPS Status
 
 on:
   workflow_dispatch:
+    inputs:
+      send:
+        description: "Send a real notification only if today's quota is unused"
+        type: boolean
+        default: false
   schedule:
     # 每天 09:00 北京时间 = 01:00 UTC
     - cron: "0 1 * * *"
 
+# Serialize all runs of this workflow; the repository ledger is the durable lock.
+concurrency:
+  group: oracle-vps-pushdeer-daily
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 jobs:
   notify:
+    if: github.ref_name == github.event.repository.default_branch
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: 采集并推送
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 采集状态（不推送）
         env:
-          PUSHDEER_KEY: ${{ secrets.PUSHDEER_KEY }}
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
         run: |
           set -euo pipefail
-          if [ -z "${PUSHDEER_KEY:-}" ] || [ -z "${VPS_HOST:-}" ] || [ -z "${VPS_SSH_KEY:-}" ]; then
-            echo "缺少 Secrets：PUSHDEER_KEY / VPS_HOST / VPS_SSH_KEY"
+          if [ -z "${VPS_HOST:-}" ] || [ -z "${VPS_SSH_KEY:-}" ]; then
+            echo "缺少 Secrets：VPS_HOST / VPS_SSH_KEY"
             exit 1
           fi
 
@@ -64,24 +82,17 @@ jobs:
           TITLE="$(printf '%s\n' "$STATUS" | head -n 1)"
           DESP="$(printf '%s\n' "$STATUS" | tail -n +2)"
 
-          if [ "${#DESP}" -gt 3500 ]; then
-            DESP="$(printf '%s' "$DESP" | head -c 3500)\n…(已截断)"
-          fi
+          umask 077
+          printf '%s' "$TITLE" > "$RUNNER_TEMP/oracle-pushdeer-title.txt"
+          printf '%s' "$DESP" > "$RUNNER_TEMP/oracle-pushdeer-description.txt"
 
-          ok=0
-          for base in \
-            "https://api2.pushdeer.com/message/push" \
-            "https://api.pushdeer.com/message/push"
-          do
-            if curl -fsS --connect-timeout 15 --max-time 40 -X POST "$base" \
-              --data-urlencode "pushkey=${PUSHDEER_KEY}" \
-              --data-urlencode "text=${TITLE}" \
-              --data-urlencode "desp=${DESP}"; then
-              echo
-              echo "pushed via $base"
-              ok=1
-              break
-            fi
-            echo "failed: $base" >&2
-          done
-          [ "$ok" = 1 ] || exit 1
+      - name: 按北京时间日历日核验并最多推送一次
+        env:
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          PUSHDEER_KEY: ${{ secrets.PUSHDEER_KEY }}
+          DAILY_MODE: ${{ (github.event_name == 'schedule' || inputs.send == true) && 'send' || 'verify' }}
+        run: |
+          set -euo pipefail
+          python3 pushdeer_daily.py "$RUNNER_TEMP/oracle-pushdeer-title.txt" "$RUNNER_TEMP/oracle-pushdeer-description.txt"
